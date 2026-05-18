@@ -194,11 +194,22 @@ def _load_daily_close_prices() -> dict[str, pd.Series] | None:
     prices: dict[str, pd.Series] = {}
     import json as _json
 
-    for fp in sorted(data_dir.glob("*_1d.json")):
-        pair_name = fp.stem.replace("-1d", "").replace("-USDT", "/USDT:USDT")
-        # Handle both naming conventions
-        if "/" not in pair_name:
-            pair_name = fp.stem.replace("-1d", "").replace("-", "/", 1).replace("-", ":", 1)
+    for fp in sorted(data_dir.glob("*-1d.json")):
+        # File naming: BTC_USDT-USDT-1d.json or BTC-USDT:USDT_1d.json
+        stem = fp.stem
+        if stem.endswith("-1d"):
+            # Format: BTC_USDT-USDT-1d → split on last "-"
+            base_part = stem[:-3]  # BTC_USDT-USDT
+            parts = base_part.rsplit("-", 1)  # ["BTC_USDT", "USDT"]
+            if len(parts) == 2:
+                pair_name = parts[0].replace("_", "/") + ":" + parts[1]
+            else:
+                pair_name = base_part.replace("_", "/")
+        elif "_1d" in stem:
+            # Format: BTC-USDT:USDT_1d → strip _1d
+            pair_name = stem.replace("_1d", "")
+        else:
+            pair_name = stem
         with open(fp) as f:
             raw = _json.load(f)
         price_df = pd.DataFrame(raw)
