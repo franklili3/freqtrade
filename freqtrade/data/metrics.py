@@ -130,35 +130,150 @@ def _build_daily_equity_series(
     trades: pd.DataFrame, *, starting_balance: float, open_date_col: str = "open_date",
     close_date_col: str = "close_date", profit_col: str = "profit_abs",
 ) -> pd.DataFrame:
-    """Build a daily equity curve from trade data.
+    """Build a daily equity curve from trade data using mark-to-market.
 
-    Maps each trade's open-to-close profit onto a daily NAV series, so that
-    drawdown reflects intra-trade unrealised P&L — matching empyrical's
-    daily-return methodology.
+    For each day the equity is::
 
-    For a trade opened on day A and closed on day B, the total profit is
-    linearly distributed across each calendar day in [A, B].  The NAV at
-    each day-end is starting_balance + cumulative allocated profit.
+        equity = starting_balance
+                 + cumulative_realized_pnl
+                 + sum(position_direction * amount * (close_price - open_price))
+
+    This uses actual daily close prices to compute unrealised P&L on open
+    positions, giving a true mark-to-market equity curve.
+
+    Falls back to linear P&L allocation when price data is not available.
     """
     if len(trades) == 0:
         return pd.DataFrame()
 
-    # Sort by open_date to match pyfolio/empyrical convention
     trades_sorted = trades.sort_values(open_date_col).reset_index(drop=True)
 
-    # Determine the full date range
     first_open = pd.Timestamp(trades_sorted[open_date_col].iloc[0]).floor('D')
     last_close = pd.Timestamp(trades_sorted[close_date_col].iloc[-1]).floor('D')
     all_dates = pd.date_range(first_open, last_close, freq='D')
 
+    # Try to load daily close prices for mark-to-market
+    prices = _load_daily_close_prices()
+
+    if prices is not None and _prices_cover_pairs(trades_sorted, prices):
+        return _build_daily_equity_mtm(
+            trades_sorted, all_dates, starting_balance, prices,
+            open_date_col, close_date_col,
+        )
+
+    # Fallback: linear P&L allocation
+    return _build_daily_equity_linear(
+        trades_sorted, all_dates, starting_balance,
+        open_date_col, close_date_col, profit_col,
+    )
+
+
+def _prices_cover_pairs(trades: pd.DataFrame, prices: dict) -> bool:
+    """Check if we have price data for all pairs in the trades."""
+    return all(p in prices for p in trades["pair"].unique())
+
+
+def _load_daily_close_prices() -> dict[str, pd.Series] | None:
+    """Try to load daily close prices from freqtrade data directory."""
+    from pathlib import Path
+
+    data_dirs = [
+        Path("user_data/data/binance/futures"),
+        Path("user_data/data/binance"),
+        Path("data/binance/futures"),
+        Path("data/binance"),
+    ]
+    data_dir = None
+    for d in data_dirs:
+        if d.exists():
+            data_dir = d
+            break
+    if data_dir is None:
+        return None
+
+    prices: dict[str, pd.Series] = {}
+    import json as _json
+
+    for fp in sorted(data_dir.glob("*_1d.json")):
+        pair_name = fp.stem.replace("-1d", "").replace("-USDT", "/USDT:USDT")
+        # Handle both naming conventions
+        if "/" not in pair_name:
+            pair_name = fp.stem.replace("-1d", "").replace("-", "/", 1).replace("-", ":", 1)
+        with open(fp) as f:
+            raw = _json.load(f)
+        price_df = pd.DataFrame(raw)
+        price_df["date"] = pd.to_datetime(price_df["timestamp"], unit="ms")
+        price_s = price_df.set_index("date")["close"]
+        price_s.index = price_s.index.floor("D")
+        prices[pair_name] = price_s
+
+    return prices if prices else None
+
+
+def _build_daily_equity_mtm(
+    trades: pd.DataFrame, all_dates: pd.DatetimeIndex, starting_balance: float,
+    prices: dict[str, pd.Series],
+    open_date_col: str, close_date_col: str,
+) -> pd.DataFrame:
+    """Build daily equity using mark-to-market: realized + unrealised P&L."""
+    n = len(all_dates)
+    date_to_idx = {d: i for i, d in enumerate(all_dates)}
+
+    # 1) Cumulative realised P&L (step function at each close_date)
+    cum_realized = np.zeros(n, dtype=float)
+    positions = []
+    for _, trade in trades.iterrows():
+        close_dt = pd.Timestamp(trade[close_date_col]).floor("D")
+        close_idx = date_to_idx.get(close_dt)
+        if close_idx is not None:
+            cum_realized[close_idx:] += trade["profit_abs"]
+        positions.append({
+            "pair": trade["pair"],
+            "amount": trade["amount"],
+            "direction": -1 if trade.get("is_short", False) else 1,
+            "open_rate": trade["open_rate"],
+            "open_dt": pd.Timestamp(trade[open_date_col]).floor("D"),
+            "close_dt": close_dt,
+        })
+
+    # 2) Unrealised P&L from open positions
+    unrealized = np.zeros(n, dtype=float)
+    for pos in positions:
+        open_idx = date_to_idx.get(pos["open_dt"])
+        close_idx = date_to_idx.get(pos["close_dt"])
+        if open_idx is None or close_idx is None:
+            continue
+        pair_px = prices.get(pos["pair"])
+        if pair_px is None:
+            continue
+        for i in range(open_idx, min(close_idx, n)):
+            day_ts = pd.Timestamp(all_dates[i])
+            if day_ts in pair_px.index:
+                close_px = pair_px[day_ts]
+                unrealized[i] += pos["direction"] * pos["amount"] * (close_px - pos["open_rate"])
+
+    # 3) Daily equity = starting_balance + realized + unrealised
+    daily_equity = starting_balance + cum_realized + unrealized
+
+    equity = pd.DataFrame({"date": all_dates})
+    equity["equity"] = daily_equity
+    equity["daily_pnl"] = equity["equity"].diff().fillna(0.0)
+    equity["cumulative_pnl"] = equity["equity"] - starting_balance
+    return equity
+
+
+def _build_daily_equity_linear(
+    trades: pd.DataFrame, all_dates: pd.DatetimeIndex, starting_balance: float,
+    open_date_col: str, close_date_col: str, profit_col: str,
+) -> pd.DataFrame:
+    """Build daily equity by linearly allocating each trade's P&L across holding days."""
     daily_pnl = pd.Series(0.0, index=all_dates)
 
-    for _, trade in trades_sorted.iterrows():
+    for _, trade in trades.iterrows():
         open_dt = pd.Timestamp(trade[open_date_col]).normalize()
         close_dt = pd.Timestamp(trade[close_date_col]).normalize()
         holding_days = max(1, (close_dt - open_dt).days)
         pnl_per_day = trade[profit_col] / holding_days
-        # Include both open_date and close_date days (matching pyfolio script)
         trade_dates = pd.date_range(open_dt, close_dt, freq='D')
         for d in trade_dates:
             if d in daily_pnl.index:
