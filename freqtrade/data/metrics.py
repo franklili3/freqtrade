@@ -455,9 +455,11 @@ def calculate_max_drawdown(
     # max_drawdown_df has an extra zero row at the start
 
     # Calculate maximum drawdown
+    # When using daily equity curve, always find the maximum *relative* drawdown
+    # because absolute and relative peaks can differ on a NAV curve.
     idxmin = (
         max_drawdown_df["drawdown_relative"].idxmax()
-        if relative
+        if (relative or use_daily)
         else max_drawdown_df["drawdown"].idxmin()
     )
     high_idx = max_drawdown_df.iloc[: idxmin + 1]["high_value"].idxmax()
@@ -776,7 +778,7 @@ def calculate_calmar(
     # calculate max drawdown
     try:
         drawdown = calculate_max_drawdown(
-            trades, value_col="profit_abs", starting_balance=starting_balance
+            trades, value_col="profit_abs", starting_balance=starting_balance, relative=True
         )
         max_drawdown = drawdown.relative_account_drawdown
     except ValueError:
