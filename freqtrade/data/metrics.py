@@ -126,6 +126,51 @@ def create_cum_profit(
     return df
 
 
+def _build_daily_equity_series(
+    trades: pd.DataFrame, *, starting_balance: float, open_date_col: str = "open_date",
+    close_date_col: str = "close_date", profit_col: str = "profit_abs",
+) -> pd.DataFrame:
+    """Build a daily equity curve from trade data.
+
+    Maps each trade's open-to-close profit onto a daily NAV series, so that
+    drawdown reflects intra-trade unrealised P&L — matching empyrical's
+    daily-return methodology.
+
+    For a trade opened on day A and closed on day B, the total profit is
+    linearly distributed across each calendar day in [A, B].  The NAV at
+    each day-end is starting_balance + cumulative allocated profit.
+    """
+    if len(trades) == 0:
+        return pd.DataFrame()
+
+    # Sort by open_date to match pyfolio/empyrical convention
+    trades_sorted = trades.sort_values(open_date_col).reset_index(drop=True)
+
+    # Determine the full date range
+    first_open = pd.Timestamp(trades_sorted[open_date_col].iloc[0]).floor('D')
+    last_close = pd.Timestamp(trades_sorted[close_date_col].iloc[-1]).floor('D')
+    all_dates = pd.date_range(first_open, last_close, freq='D')
+
+    daily_pnl = pd.Series(0.0, index=all_dates)
+
+    for _, trade in trades_sorted.iterrows():
+        open_dt = pd.Timestamp(trade[open_date_col]).normalize()
+        close_dt = pd.Timestamp(trade[close_date_col]).normalize()
+        holding_days = max(1, (close_dt - open_dt).days)
+        pnl_per_day = trade[profit_col] / holding_days
+        # Include both open_date and close_date days (matching pyfolio script)
+        trade_dates = pd.date_range(open_dt, close_dt, freq='D')
+        for d in trade_dates:
+            if d in daily_pnl.index:
+                daily_pnl[d] += pnl_per_day
+
+    equity = pd.DataFrame({"date": all_dates})
+    equity["daily_pnl"] = daily_pnl.values
+    equity["cumulative_pnl"] = equity["daily_pnl"].cumsum()
+    equity["equity"] = starting_balance + equity["cumulative_pnl"]
+    return equity
+
+
 def _calc_drawdown_series(
     profit_results: pd.DataFrame, *, date_col: str, value_col: str, starting_balance: float
 ) -> pd.DataFrame:
@@ -211,8 +256,13 @@ def calculate_max_drawdown(
     starting_balance: float = 0,
     relative: bool = False,
 ) -> DrawDownResult:
-    """
-    Calculate max drawdown and current drawdown with corresponding dates
+    """Calculate max drawdown and current drawdown with corresponding dates.
+
+    When ``open_date`` is available in *trades*, a **daily equity curve** is
+    built first so that intra-trade unrealised P&L is reflected in the
+    drawdown — matching the empyrical / daily-return methodology.
+    Otherwise the original per-trade cumsum logic is used.
+
     :param trades: DataFrame containing trades (requires columns close_date and profit_abs)
     :param date_col: Column in DataFrame to use for dates (defaults to 'close_date')
     :param value_col: Column in DataFrame to use for values (defaults to 'profit_abs')
@@ -226,10 +276,56 @@ def calculate_max_drawdown(
     if len(trades) == 0:
         raise ValueError("Trade dataframe empty.")
 
-    profit_results = trades.sort_values(date_col).reset_index(drop=True)
-    max_drawdown_df = _calc_drawdown_series(
-        profit_results, date_col=date_col, value_col=value_col, starting_balance=starting_balance
+    # ---- empyrical-style: use daily equity curve when possible ----
+    use_daily = (
+        starting_balance > 0
+        and "open_date" in trades.columns
+        and "profit_abs" in trades.columns
     )
+
+    if use_daily:
+        daily_eq = _build_daily_equity_series(
+            trades.sort_values(date_col).reset_index(drop=True),
+            starting_balance=starting_balance,
+        )
+        if len(daily_eq) > 0:
+            # Treat daily equity as pseudo-trades for the drawdown calc
+            profit_results = daily_eq.rename(columns={"daily_pnl": value_col, "date": date_col})
+            # Reset starting_balance to 0 so _calc_drawdown_series uses
+            # the actual equity values directly
+            effective_start_balance = 0.0
+            # Override cumulative to be the equity itself
+            max_drawdown_df = _calc_drawdown_series(
+                profit_results,
+                date_col=date_col,
+                value_col=value_col,
+                starting_balance=effective_start_balance,
+            )
+            # Patch: replace cumulative/high_value with actual equity values
+            # so dates and values are correct
+            nav_series = daily_eq["equity"].values
+            peak_nav = np.maximum.accumulate(nav_series)
+            max_drawdown_df["cumulative"] = np.concatenate([[0.0], nav_series])
+            max_drawdown_df["high_value"] = np.concatenate([[0.0], peak_nav])
+            max_drawdown_df["drawdown"] = np.concatenate(
+                [[0.0], nav_series - peak_nav]
+            )
+            max_drawdown_df["drawdown_relative"] = np.concatenate(
+                [[0.0], (peak_nav - nav_series) / np.where(peak_nav == 0, 1e-8, peak_nav)]
+            )
+        else:
+            profit_results = trades.sort_values(date_col).reset_index(drop=True)
+            max_drawdown_df = _calc_drawdown_series(
+                profit_results,
+                date_col=date_col,
+                value_col=value_col,
+                starting_balance=starting_balance,
+            )
+    else:
+        profit_results = trades.sort_values(date_col).reset_index(drop=True)
+        max_drawdown_df = _calc_drawdown_series(
+            profit_results, date_col=date_col, value_col=value_col, starting_balance=starting_balance
+        )
     # max_drawdown_df has an extra zero row at the start
 
     # Calculate maximum drawdown
@@ -239,15 +335,15 @@ def calculate_max_drawdown(
         else max_drawdown_df["drawdown"].idxmin()
     )
     high_idx = max_drawdown_df.iloc[: idxmin + 1]["high_value"].idxmax()
-    high_date = profit_results.at[max(high_idx - 1, 0), date_col]
-    low_date = profit_results.at[max(idxmin - 1, 0), date_col]
+    high_date = max_drawdown_df.at[high_idx, "date"]
+    low_date = max_drawdown_df.at[idxmin, "date"]
     high_val = max_drawdown_df.at[high_idx, "cumulative"]
     low_val = max_drawdown_df.at[idxmin, "cumulative"]
     max_drawdown_rel = max_drawdown_df.at[idxmin, "drawdown_relative"]
 
     # Calculate current drawdown
     current_high_idx = max_drawdown_df["high_value"].iloc[:-1].idxmax()
-    current_high_date = profit_results.at[max(current_high_idx - 1, 0), date_col]
+    current_high_date = max_drawdown_df.at[current_high_idx, "date"]
     current_high_value = max_drawdown_df.iloc[-1]["high_value"]
     current_cumulative = max_drawdown_df.iloc[-1]["cumulative"]
     current_drawdown_abs = current_high_value - current_cumulative
