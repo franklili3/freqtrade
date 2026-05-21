@@ -761,19 +761,23 @@ def calculate_calmar(
     starting_balance: float,
 ) -> float:
     """
-    Calculate calmar from trades data.
+    Calculate Calmar ratio from trades data.
+    Standard definition: CAGR / |Max Drawdown|
     :param trades: DataFrame containing trades (requires columns close_date and profit_abs)
     :return: calmar
     """
     if (len(trades) == 0) or (min_date is None) or (max_date is None) or (min_date == max_date):
         return 0.0
 
-    total_profit = trades["profit_abs"].sum() / starting_balance
-    days_period = max(1, (max_date - min_date).days)
+    total_profit = trades["profit_abs"].sum()
+    final_balance = starting_balance + total_profit
+    years = max(1, (max_date - min_date).days) / 365.25
 
-    # adding slippage of 0.1% per trade
-    # total_profit = total_profit - 0.0005
-    expected_returns_mean = total_profit / days_period * 100
+    # CAGR = (final/initial)^(1/years) - 1
+    if final_balance <= 0:
+        cagr = -1.0  # Total loss
+    else:
+        cagr = (final_balance / starting_balance) ** (1 / years) - 1
 
     # calculate max drawdown
     try:
@@ -784,7 +788,10 @@ def calculate_calmar(
     except ValueError:
         return 0.0
 
-    return _calculate_annualized_ratio(expected_returns_mean, max_drawdown)
+    if max_drawdown == 0 or np.isnan(max_drawdown):
+        return -100.0
+
+    return float(cagr / max_drawdown)
 
 
 def calculate_calmar_from_balance(
@@ -811,10 +818,12 @@ def calculate_calmar_from_balance(
 
     starting_balance = float(wallet[balance_col].iloc[0])
     final_balance = float(wallet[balance_col].iloc[-1])
-    days_period = max(1, (wallet[date_col].iloc[-1] - wallet[date_col].iloc[0]).days)
+    years = max(1, (wallet[date_col].iloc[-1] - wallet[date_col].iloc[0]).days) / 365.25
 
-    total_profit = (final_balance - starting_balance) / starting_balance
-    expected_returns_mean = total_profit / days_period * 100
+    if final_balance <= 0:
+        cagr = -1.0  # Total loss
+    else:
+        cagr = (final_balance / starting_balance) ** (1 / years) - 1
 
     try:
         drawdown = calculate_max_drawdown_from_balance(
@@ -826,7 +835,10 @@ def calculate_calmar_from_balance(
     except ValueError:
         return 0.0
 
-    return _calculate_annualized_ratio(expected_returns_mean, max_drawdown)
+    if max_drawdown == 0 or np.isnan(max_drawdown):
+        return -100.0
+
+    return float(cagr / max_drawdown)
 
 
 def calculate_sqn(trades: pd.DataFrame, starting_balance: float) -> float:
