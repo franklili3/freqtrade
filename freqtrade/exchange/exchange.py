@@ -709,6 +709,16 @@ class Exchange:
         Reload / Initialize markets both sync and async if refresh interval has passed
 
         """
+        # Skip exchange API call in backtest/hyperopt mode
+        # Market data is loaded from local files, no need to query exchange
+        from freqtrade.enums import RunMode
+        if self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+            if self._last_markets_refresh == 0:
+                # Initialize empty markets dict to avoid errors
+                self._markets = {}
+                self._last_markets_refresh = dt_ts()
+            return None
+
         # Check whether markets have to be reloaded
         is_initial = self._last_markets_refresh == 0
         if (
