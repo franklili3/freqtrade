@@ -19,12 +19,26 @@ from freqtrade.enums import SignalTagType, SignalType
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_floats(obj: Any) -> Any:
+    """Replace NaN/Inf with None so rapidjson NM_NATIVE can serialize."""
+    if isinstance(obj, float):
+        if obj != obj or obj == float('inf') or obj == float('-inf'):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_floats(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_floats(v) for v in obj]
+    return obj
+
+
 def dump_json_to_file(file_obj: TextIO, data: Any) -> None:
     """
     Dump JSON data into a file object
     :param file_obj: File object to write to
     :param data: JSON Data to save
     """
+    data = _sanitize_floats(data)
     rapidjson.dump(data, file_obj, default=str, number_mode=rapidjson.NM_NATIVE)
 
 
