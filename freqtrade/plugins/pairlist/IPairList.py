@@ -237,10 +237,17 @@ class IPairList(LoggingMixin, ABC):
         black_listed
         """
         markets = self._exchange.markets
-        if not markets:
+        # Skip market validation in backtest/hyperopt mode
+        from freqtrade.enums import RunMode
+        if not markets and self._config.get("runmode") not in (RunMode.BACKTEST, RunMode.HYPEROPT):
             raise OperationalException(
                 "Markets not loaded. Make sure that exchange is initialized correctly."
             )
+
+        # Skip pair validation in backtest/hyperopt mode when markets are not loaded
+        from freqtrade.enums import RunMode
+        if not markets and self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+            return pairlist
 
         sanitized_whitelist: list[str] = []
         for pair in pairlist:

@@ -461,6 +461,10 @@ class Exchange:
     def markets(self) -> dict[str, Any]:
         """exchange ccxt markets"""
         if not self._markets:
+            # Skip market loading in backtest/hyperopt mode
+            from freqtrade.enums import RunMode
+            if self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+                return {}
             logger.info("Markets were not loaded. Loading them now..")
             self.reload_markets(True)
         return self._markets
@@ -542,7 +546,9 @@ class Exchange:
         if this was requested in parameters.
         """
         markets = self.markets
-        if not markets:
+        # Skip market validation in backtest/hyperopt mode
+        from freqtrade.enums import RunMode
+        if not markets and self._config.get("runmode") not in (RunMode.BACKTEST, RunMode.HYPEROPT):
             raise OperationalException("Markets were not loaded.")
 
         if base_currencies:
@@ -760,6 +766,10 @@ class Exchange:
         :param stake_currency: Stake-currency to validate
         :raise: OperationalException if stake-currency is not available.
         """
+        # Skip validation in backtest/hyperopt mode
+        from freqtrade.enums import RunMode
+        if self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+            return
         if not self._markets:
             raise OperationalException(
                 "Could not load markets, therefore cannot start. "
@@ -1081,7 +1091,10 @@ class Exchange:
     def get_max_pair_stake_amount(self, pair: str, price: float, leverage: float = 1.0) -> float:
         max_stake_amount = self._get_stake_amount_limit(pair, price, 0.0, "max", leverage)
         if max_stake_amount is None:
-            # * Should never be executed
+            # In backtest mode, return a large number (unlimited)
+            from freqtrade.enums import RunMode
+            if self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+                return 1e12  # Effectively unlimited
             raise OperationalException(
                 f"{self.name}.get_max_pair_stake_amount should never set max_stake_amount to None"
             )
@@ -1100,6 +1113,10 @@ class Exchange:
         try:
             market = self.markets[pair]
         except KeyError:
+            # Skip market info in backtest/hyperopt mode
+            from freqtrade.enums import RunMode
+            if self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+                return self._config.get("min_stake_amount", None)  # None → no limit
             raise ValueError(f"Can't get market information for symbol {pair}")
 
         stake_limits = []
@@ -2477,6 +2494,10 @@ class Exchange:
         try:
             if self._config["dry_run"] and self._config.get("fee", None) is not None:
                 return self._config["fee"]
+            # Skip market loading in backtest/hyperopt mode
+            from freqtrade.enums import RunMode
+            if self._config.get("runmode") in (RunMode.BACKTEST, RunMode.HYPEROPT):
+                return self._config.get("fee", 0.0005)  # Default 0.05%
             # validate that markets are loaded before trying to get fee
             if self._api.markets is None or len(self._api.markets) == 0:
                 self._api.load_markets(params={})
