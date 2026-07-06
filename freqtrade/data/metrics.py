@@ -99,6 +99,22 @@ def combine_dataframes_with_mean(
     return df_comb
 
 
+def _has_mtm_metadata(trades: pd.DataFrame | None, starting_balance: float) -> bool:
+    """True if we can compute mark-to-market daily equity from trades.
+
+    Requires a positive starting balance plus trades containing both
+    ``open_date`` and ``profit_abs`` columns. Used by reporting code to
+    decide whether to suffix emitted metric keys with ``_mtm`` or
+    ``_trade``.
+    """
+    if not starting_balance or starting_balance <= 0:
+        return False
+    if trades is None or len(trades) == 0:
+        return False
+    cols = set(trades.columns)
+    return {"open_date", "profit_abs"}.issubset(cols)
+
+
 def create_cum_profit(
     df: pd.DataFrame, trades: pd.DataFrame, col_name: str, timeframe: str
 ) -> pd.DataFrame:
@@ -126,150 +142,222 @@ def create_cum_profit(
     return df
 
 
+# ── Feather price cache (module-level) ──────────────────────────
+_FEATHER_PRICES: dict[str, pd.Series] | None = None
+
+
+def _load_feather_daily_prices() -> dict[str, pd.Series]:
+    """Load daily close prices from feather files (same source as
+    generate_tear_sheets.py).  Covers the full date range and avoids
+    tz-mismatch issues by storing tz-aware UTC indices.
+    """
+    from pathlib import Path
+
+    feather_dirs = [
+        Path("user_data/data/binance/futures"),
+        Path("user_data/data/binance"),
+    ]
+    data_dir = None
+    for d in feather_dirs:
+        if d.exists():
+            data_dir = d
+            break
+
+    prices: dict[str, pd.Series] = {}
+    if data_dir is None:
+        return prices
+
+    # Map feather filenames to pair names
+    pair_file_map = {
+        "BTC_USDT_USDT-1d-futures.feather": "BTC/USDT:USDT",
+        "ETH_USDT_USDT-1d-futures.feather": "ETH/USDT:USDT",
+    }
+    for fname, pair_name in pair_file_map.items():
+        fpath = data_dir / fname
+        if fpath.exists():
+            df = pd.read_feather(fpath)
+            df["date"] = pd.to_datetime(df["date"], utc=True)
+            s = df.set_index("date")["close"].sort_index()
+            s.index = s.index.floor("D")
+            prices[pair_name] = s
+
+    # Fallback: scan all feather files in directory
+    if not prices:
+        for fp in sorted(data_dir.glob("*1d*.feather")):
+            stem = fp.stem
+            # Try to extract pair name
+            for pattern in ["BTC", "ETH"]:
+                if pattern in stem:
+                    if "USDT" in stem:
+                        pair_name = f"{pattern}/USDT:USDT"
+                        df = pd.read_feather(fp)
+                        df["date"] = pd.to_datetime(df["date"], utc=True)
+                        s = df.set_index("date")["close"].sort_index()
+                        s.index = s.index.floor("D")
+                        prices[pair_name] = s
+                        break
+
+    return prices
+
+
+def _get_cached_feather_prices() -> dict[str, pd.Series]:
+    """Return feather prices, loading once on first call."""
+    global _FEATHER_PRICES
+    if _FEATHER_PRICES is None:
+        _FEATHER_PRICES = _load_feather_daily_prices()
+    return _FEATHER_PRICES
+
+
 def _build_daily_equity_series(
     trades: pd.DataFrame, *, starting_balance: float, open_date_col: str = "open_date",
     close_date_col: str = "close_date", profit_col: str = "profit_abs",
 ) -> pd.DataFrame:
     """Build a daily equity curve from trade data using mark-to-market.
 
-    For each day the equity is::
-
-        equity = starting_balance
-                 + cumulative_realized_pnl
-                 + sum(position_direction * amount * (close_price - open_price))
-
-    This uses actual daily close prices to compute unrealised P&L on open
-    positions, giving a true mark-to-market equity curve.
-
-    Falls back to linear P&L allocation when price data is not available.
+    Uses the same event-driven margin model as generate_tear_sheets.py
+    so that freqtrade and empyrical report identical MDD values.
     """
     if len(trades) == 0:
         return pd.DataFrame()
 
     trades_sorted = trades.sort_values(open_date_col).reset_index(drop=True)
 
-    first_open = pd.Timestamp(trades_sorted[open_date_col].iloc[0]).floor('D')
-    last_close = pd.Timestamp(trades_sorted[close_date_col].iloc[-1]).floor('D')
-    all_dates = pd.date_range(first_open, last_close, freq='D')
+    # Load feather prices (same source as generate_tear_sheets.py)
+    prices = _get_cached_feather_prices()
+    pairs_in_trades = set(trades_sorted["pair"].unique())
+    all_pairs_covered = all(p in prices for p in pairs_in_trades)
 
-    # Try to load daily close prices for mark-to-market
-    prices = _load_daily_close_prices()
-
-    if prices is not None and _prices_cover_pairs(trades_sorted, prices):
+    if all_pairs_covered:
         return _build_daily_equity_mtm(
-            trades_sorted, all_dates, starting_balance, prices,
+            trades_sorted, starting_balance, prices,
             open_date_col, close_date_col,
         )
 
     # Fallback: linear P&L allocation
+    first_open = pd.Timestamp(trades_sorted[open_date_col].iloc[0]).floor("D")
+    last_close = pd.Timestamp(trades_sorted[close_date_col].iloc[-1]).floor("D")
+    all_dates = pd.date_range(first_open, last_close, freq="D")
     return _build_daily_equity_linear(
         trades_sorted, all_dates, starting_balance,
         open_date_col, close_date_col, profit_col,
     )
 
 
-def _prices_cover_pairs(trades: pd.DataFrame, prices: dict) -> bool:
-    """Check if we have price data for all pairs in the trades."""
-    return all(p in prices for p in trades["pair"].unique())
-
-
-def _load_daily_close_prices() -> dict[str, pd.Series] | None:
-    """Try to load daily close prices from freqtrade data directory."""
-    from pathlib import Path
-
-    data_dirs = [
-        Path("user_data/data/binance/futures"),
-        Path("user_data/data/binance"),
-        Path("data/binance/futures"),
-        Path("data/binance"),
-    ]
-    data_dir = None
-    for d in data_dirs:
-        if d.exists():
-            data_dir = d
-            break
-    if data_dir is None:
-        return None
-
-    prices: dict[str, pd.Series] = {}
-    import json as _json
-
-    for fp in sorted(data_dir.glob("*-1d.json")):
-        # File naming: BTC_USDT-USDT-1d.json or BTC-USDT:USDT_1d.json
-        stem = fp.stem
-        if stem.endswith("-1d"):
-            # Format: BTC_USDT-USDT-1d → split on last "-"
-            base_part = stem[:-3]  # BTC_USDT-USDT
-            parts = base_part.rsplit("-", 1)  # ["BTC_USDT", "USDT"]
-            if len(parts) == 2:
-                pair_name = parts[0].replace("_", "/") + ":" + parts[1]
-            else:
-                pair_name = base_part.replace("_", "/")
-        elif "_1d" in stem:
-            # Format: BTC-USDT:USDT_1d → strip _1d
-            pair_name = stem.replace("_1d", "")
-        else:
-            pair_name = stem
-        with open(fp) as f:
-            raw = _json.load(f)
-        price_df = pd.DataFrame(raw)
-        price_df["date"] = pd.to_datetime(price_df["timestamp"], unit="ms")
-        price_s = price_df.set_index("date")["close"]
-        price_s.index = price_s.index.floor("D")
-        prices[pair_name] = price_s
-
-    return prices if prices else None
-
-
 def _build_daily_equity_mtm(
-    trades: pd.DataFrame, all_dates: pd.DatetimeIndex, starting_balance: float,
+    trades: pd.DataFrame, starting_balance: float,
     prices: dict[str, pd.Series],
     open_date_col: str, close_date_col: str,
 ) -> pd.DataFrame:
-    """Build daily equity using mark-to-market: realized + unrealised P&L."""
-    n = len(all_dates)
-    date_to_idx = {d: i for i, d in enumerate(all_dates)}
+    """Build daily equity using event-driven margin model (identical to
+    generate_tear_sheets.py's trades_to_returns).
 
-    # 1) Cumulative realised P&L (step function at each close_date)
-    cum_realized = np.zeros(n, dtype=float)
-    positions = []
-    for _, trade in trades.iterrows():
-        close_dt = pd.Timestamp(trade[close_date_col]).floor("D")
-        close_idx = date_to_idx.get(close_dt)
-        if close_idx is not None:
-            cum_realized[close_idx:] += trade["profit_abs"]
-        positions.append({
-            "pair": trade["pair"],
-            "amount": trade["amount"],
-            "direction": -1 if trade.get("is_short", False) else 1,
-            "open_rate": trade["open_rate"],
-            "open_dt": pd.Timestamp(trade[open_date_col]).floor("D"),
-            "close_dt": close_dt,
-        })
+    Equity per day::
 
-    # 2) Unrealised P&L from open positions
-    unrealized = np.zeros(n, dtype=float)
-    for pos in positions:
-        open_idx = date_to_idx.get(pos["open_dt"])
-        close_idx = date_to_idx.get(pos["close_dt"])
-        if open_idx is None or close_idx is None:
-            continue
-        pair_px = prices.get(pos["pair"])
-        if pair_px is None:
-            continue
-        for i in range(open_idx, min(close_idx, n)):
-            day_ts = pd.Timestamp(all_dates[i])
-            if day_ts in pair_px.index:
-                close_px = pair_px[day_ts]
-                unrealized[i] += pos["direction"] * pos["amount"] * (close_px - pos["open_rate"])
+        equity = cash + sum(amount * current_price) for longs
+    """
+    n_trades = len(trades)
 
-    # 3) Daily equity = starting_balance + realized + unrealised
-    daily_equity = starting_balance + cum_realized + unrealized
+    # Determine date range from trades
+    first_open = pd.Timestamp(trades[open_date_col].iloc[0]).floor("D")
+    last_close = pd.Timestamp(trades[close_date_col].iloc[-1]).floor("D")
+    # Ensure UTC
+    if first_open.tzinfo is None:
+        first_open = first_open.tz_localize("UTC")
+    if last_close.tzinfo is None:
+        last_close = last_close.tz_localize("UTC")
+    all_dates = pd.date_range(first_open, last_close, freq="D", tz="UTC")
 
-    equity = pd.DataFrame({"date": all_dates})
-    equity["equity"] = daily_equity
+    # Build event-driven schedule (same logic as generate_tear_sheets.py)
+    events: list[tuple] = []
+    for i, trade in trades.iterrows():
+        open_ts = pd.Timestamp(trade[open_date_col]).floor("D")
+        close_ts = pd.Timestamp(trade[close_date_col]).floor("D")
+        if open_ts.tzinfo is None:
+            open_ts = open_ts.tz_localize("UTC")
+        if close_ts.tzinfo is None:
+            close_ts = close_ts.tz_localize("UTC")
+        events.append((open_ts, "open", i))
+        events.append((close_ts, "close", i))
+    events.sort(key=lambda x: (x[0], 0 if x[1] == "close" else 1))
+
+    # Build fallback price map from trade open/close rates
+    fallback_prices: dict[tuple[str, str], float] = {}
+    for i, trade in trades.iterrows():
+        pair = trade["pair"]
+        open_ts = pd.Timestamp(trade[open_date_col]).floor("D")
+        close_ts = pd.Timestamp(trade[close_date_col]).floor("D")
+        if open_ts.tzinfo is None:
+            open_ts = open_ts.tz_localize("UTC")
+        if close_ts.tzinfo is None:
+            close_ts = close_ts.tz_localize("UTC")
+        fallback_prices[(pair, open_ts.strftime("%Y-%m-%d"))] = trade["open_rate"]
+        fallback_prices[(pair, close_ts.strftime("%Y-%m-%d"))] = trade["close_rate"]
+
+    def get_price(pair: str, date) -> float:
+        """Get price: prefer feather daily data, fallback to trade prices."""
+        ts = pd.Timestamp(date)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        ts = ts.floor("D")
+        pair_px = prices.get(pair)
+        if pair_px is not None and ts in pair_px.index:
+            return float(pair_px.loc[ts])
+        date_str = ts.strftime("%Y-%m-%d")
+        key = (pair, date_str)
+        if key in fallback_prices:
+            return fallback_prices[key]
+        return 0.0
+
+    # Event-driven simulation
+    active_trades: dict = {}
+    cash = float(starting_balance)
+    daily_equity: dict = {}
+    event_idx = 0
+
+    for d in all_dates:
+        # Process events on or before this date
+        while event_idx < len(events) and events[event_idx][0] <= d:
+            evt_date, evt_type, tid = events[event_idx]
+            t = trades.loc[tid]
+
+            if evt_type == "open":
+                stake = float(t.get("stake_amount", 0))
+                if stake == 0 and "orders" in t and len(t["orders"]) > 0:
+                    stake = float(t["orders"][0].get("cost", 0))
+                active_trades[tid] = {
+                    "amount": float(t["amount"]),
+                    "pair": t["pair"],
+                    "is_short": bool(t.get("is_short", False)),
+                    "open_rate": float(t["open_rate"]),
+                    "stake": stake,
+                }
+                cash -= stake
+            elif evt_type == "close":
+                if tid in active_trades:
+                    info = active_trades.pop(tid)
+                    settle_price = float(t["close_rate"])
+                    if info["is_short"]:
+                        pnl = info["amount"] * (info["open_rate"] - settle_price)
+                    else:
+                        pnl = info["amount"] * (settle_price - info["open_rate"])
+                    cash += info["stake"] + pnl
+            event_idx += 1
+
+        # Daily MtM using real daily close prices
+        mtm = cash
+        for tid, info in active_trades.items():
+            current_price = get_price(info["pair"], d)
+            if info["is_short"]:
+                mtm += info["stake"] + info["amount"] * (info["open_rate"] - current_price)
+            else:
+                mtm += info["amount"] * current_price
+
+        daily_equity[d] = mtm
+
+    equity = pd.DataFrame({"date": list(daily_equity.keys())})
+    equity["equity"] = list(daily_equity.values())
     equity["daily_pnl"] = equity["equity"].diff().fillna(0.0)
-    equity["cumulative_pnl"] = equity["equity"] - starting_balance
+    equity["cumulative_pnl"] = equity["equity"] - float(starting_balance)
     return equity
 
 
@@ -633,10 +721,41 @@ def calculate_sortino(
     Calculate sortino
     :param trades: DataFrame containing trades (requires columns profit_abs)
     :return: sortino
+
+    When ``open_date`` is available and ``starting_balance > 0``, uses the
+    mark-to-market daily equity curve to compute daily returns — consistent
+    with how Sharpe / Calmar / MDD are computed in this fork. Downside
+    deviation uses the standard Sortino definition: ``sqrt(mean(downside^2))``
+    where downside is the subset of returns below MAR=0, but the sum is
+    divided by the full sample size N (not just the count of downside days).
+    Falls back to closed-trade per-trade returns otherwise.
     """
     if (len(trades) == 0) or (min_date is None) or (max_date is None) or (min_date == max_date):
         return 0
 
+    # ---- MTM daily-equity path (preferred when trade metadata available) ----
+    use_daily = (
+        starting_balance > 0
+        and "open_date" in trades.columns
+        and "profit_abs" in trades.columns
+    )
+    if use_daily:
+        daily_eq = _build_daily_equity_series(
+            trades.sort_values("close_date").reset_index(drop=True),
+            starting_balance=starting_balance,
+        )
+        if len(daily_eq) >= 2:
+            daily_returns = daily_eq["equity"].pct_change().dropna()
+            if len(daily_returns) >= 2:
+                expected_returns_mean = daily_returns.mean()
+                # Standard Sortino downside deviation:
+                # sqrt(sum(min(0, r)^2) / N) over the full sample.
+                downside_sum_sq = (daily_returns.clip(upper=0) ** 2).sum()
+                down_stdev = float(np.sqrt(downside_sum_sq / len(daily_returns)))
+                return _calculate_annualized_ratio(expected_returns_mean, down_stdev)
+        # If daily equity build failed, fall through to closed-trade calc below.
+
+    # ---- Fallback: closed-trade per-trade returns ----
     total_profit = trades["profit_abs"] / starting_balance
     days_period = max(1, (max_date - min_date).days)
 
@@ -666,8 +785,10 @@ def calculate_sortino_from_balance(
         return 0.0
 
     expected_returns_mean = daily_returns.mean()
-    downside_returns = daily_returns[daily_returns < 0]
-    down_stdev = downside_returns.std(ddof=0)
+    # Standard Sortino downside deviation: sqrt(sum(min(0, r)^2) / N)
+    # over the FULL sample size N (not just the count of downside days).
+    squared_downside = (daily_returns.clip(upper=0)) ** 2
+    down_stdev = float(np.sqrt(squared_downside.sum() / len(daily_returns)))
     return _calculate_annualized_ratio(expected_returns_mean, down_stdev)
 
 
@@ -681,10 +802,36 @@ def calculate_sharpe(
     Calculate sharpe
     :param trades: DataFrame containing trades (requires column profit_abs)
     :return: sharpe
+
+    When ``open_date`` is available and ``starting_balance > 0``, uses the
+    mark-to-market daily equity curve (closed + open position value at end of
+    each day) to compute daily returns — consistent with how Calmar and MDD
+    are computed in this fork. Falls back to closed-trade per-trade returns
+    otherwise.
     """
     if (len(trades) == 0) or (min_date is None) or (max_date is None) or (min_date == max_date):
         return 0
 
+    # ---- MTM daily-equity path (preferred when trade metadata available) ----
+    use_daily = (
+        starting_balance > 0
+        and "open_date" in trades.columns
+        and "profit_abs" in trades.columns
+    )
+    if use_daily:
+        daily_eq = _build_daily_equity_series(
+            trades.sort_values("close_date").reset_index(drop=True),
+            starting_balance=starting_balance,
+        )
+        if len(daily_eq) >= 2:
+            daily_returns = daily_eq["equity"].pct_change().dropna()
+            if len(daily_returns) >= 2:
+                expected_returns_mean = daily_returns.mean()
+                up_stdev = daily_returns.std(ddof=0)
+                return _calculate_annualized_ratio(expected_returns_mean, up_stdev)
+        # If daily equity build failed, fall through to closed-trade calc below.
+
+    # ---- Fallback: closed-trade per-trade returns ----
     total_profit = trades["profit_abs"] / starting_balance
     days_period = max(1, (max_date - min_date).days)
 

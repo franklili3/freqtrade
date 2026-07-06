@@ -8,6 +8,7 @@ from pandas import DataFrame, Series, concat, to_datetime
 
 from freqtrade.constants import BACKTEST_BREAKDOWNS, DATETIME_PRINT_FORMAT
 from freqtrade.data.metrics import (
+    _has_mtm_metadata,
     calculate_cagr,
     calculate_calmar,
     calculate_calmar_from_balance,
@@ -47,8 +48,18 @@ def convert_bt_wallet_collection(wallet_captures: list[tuple]) -> DataFrame:
     )
 
 
-def generate_wallet_stats(wallet_df: DataFrame, stake_currency: str) -> dict[str, Any]:
-    """Generate wallet statistics from the wallet DataFrame."""
+def generate_wallet_stats(
+    wallet_df: DataFrame,
+    stake_currency: str,
+    trades: DataFrame | None = None,
+) -> dict[str, Any]:
+    """Generate wallet statistics from the wallet DataFrame.
+
+    When *trades* is provided (with ``open_date`` and ``profit_abs``), the
+    drawdown is computed using the mark-to-market daily equity curve via
+    :func:`calculate_max_drawdown` so that intra-trade unrealised P&L is
+    reflected.  Otherwise the original per-snapshot wallet balance is used.
+    """
     if wallet_df is None or wallet_df.empty:
         return {}
     wallet_df.loc[:, "total_quote"] = wallet_df["rate"] * wallet_df["balance"]
@@ -65,33 +76,79 @@ def generate_wallet_stats(wallet_df: DataFrame, stake_currency: str) -> dict[str
     high_date = wallet.loc[high_idx, "date"]
     sharpe = calculate_sharpe_from_balance(wallet)
     sortino = calculate_sortino_from_balance(wallet)
-    calmar = calculate_calmar_from_balance(wallet)
-    try:
-        drawdown = calculate_max_drawdown_from_balance(wallet)
-        # max_relative_drawdown = Underwater
-        drawdown_duration = drawdown.low_date - drawdown.high_date
-
-    except ValueError:
-        drawdown = None
-        drawdown_duration = timedelta()
-    try:
-        underwater = calculate_max_drawdown_from_balance(wallet, relative=True)
-    except ValueError:
-        underwater = None
+    calmar_wallet = calculate_calmar_from_balance(wallet)
+    # Suffix basis: when trades metadata (open_date + profit_abs) is
+    # available, drawdown / calmar are recomputed via the MTM equity
+    # curve, so emitted keys are suffixed with `_mtm`. Otherwise `_trade`.
+    # Note: in wallet_stats, sharpe/sortino are always computed from wallet
+    # snapshots (`*_from_balance`) → always `_trade` basis. Only calmar and
+    # max_drawdown_account can switch to MTM when trades are available.
+    mtm_available = _has_mtm_metadata(trades, start_balance)
+    mtm_suffix = "_mtm" if mtm_available else "_trade"
+    trade_suffix = "_trade"  # wallet-snapshot based, always trade basis
+    # --- Drawdown: prefer MTM method when trades are available ---
+    drawdown = None
+    underwater = None
+    drawdown_duration = timedelta()
+    if trades is not None and len(trades) > 0 and start_balance > 0:
+        try:
+            drawdown = calculate_max_drawdown(
+                trades,
+                starting_balance=start_balance,
+                relative=False,
+            )
+            drawdown_duration = drawdown.low_date - drawdown.high_date
+        except (ValueError, Exception):
+            drawdown = None
+        try:
+            underwater = calculate_max_drawdown(
+                trades,
+                starting_balance=start_balance,
+                relative=True,
+            )
+        except (ValueError, Exception):
+            underwater = None
+    # Fallback: original wallet-balance method
+    if drawdown is None:
+        try:
+            drawdown = calculate_max_drawdown_from_balance(wallet)
+            drawdown_duration = drawdown.low_date - drawdown.high_date
+        except ValueError:
+            drawdown = None
+    if underwater is None:
+        try:
+            underwater = calculate_max_drawdown_from_balance(wallet, relative=True)
+        except ValueError:
+            underwater = None
+    # Recalculate Calmar using MTM drawdown when available
+    if drawdown is not None and drawdown.relative_account_drawdown > 0:
+        years = max(1, (wallet.iloc[-1]["date"] - wallet.iloc[0]["date"]).days) / 365.25
+        if end_balance > 0 and start_balance > 0:
+            cagr = (end_balance / start_balance) ** (1 / years) - 1
+            calmar = float(cagr / drawdown.relative_account_drawdown)
+        else:
+            calmar = calmar_wallet
+    else:
+        calmar = calmar_wallet
     return {
         "start_balance": start_balance,
         "end_balance": end_balance,
         "high_balance": high_balance,
         "low_balance": low_balance,
+        "metric_basis": "mtm" if mtm_available else "trade",
         "sharpe": sharpe,
+        "sharpe" + trade_suffix: sharpe,
         "sortino": sortino,
+        "sortino" + trade_suffix: sortino,
         "calmar": calmar,
+        "calmar" + mtm_suffix: calmar,
         "low_date": low_date.strftime(DATETIME_PRINT_FORMAT),
         "low_ts": int(low_date.timestamp() * 1000),
         "high_date": high_date.strftime(DATETIME_PRINT_FORMAT),
         "high_ts": int(high_date.timestamp() * 1000),
         # Drawdown metrics
         "max_drawdown_account": drawdown.relative_account_drawdown if drawdown else 0.0,
+        "max_drawdown_account" + mtm_suffix: drawdown.relative_account_drawdown if drawdown else 0.0,
         "max_relative_drawdown": underwater.relative_account_drawdown if underwater else 0.0,
         "max_drawdown_abs": drawdown.drawdown_abs if drawdown else 0.0,
         "drawdown_start": (
@@ -192,6 +249,13 @@ def _generate_result_line(
     except ValueError:
         drawdown = None
 
+    mtm_available = _has_mtm_metadata(result, starting_balance)
+    basis_suffix = "_mtm" if mtm_available else "_trade"
+    sortino_val = calculate_sortino(result, min_date, max_date, starting_balance)
+    sharpe_val = calculate_sharpe(result, min_date, max_date, starting_balance)
+    calmar_val = calculate_calmar(result, min_date, max_date, starting_balance)
+    mdd_account_val = drawdown.relative_account_drawdown if drawdown else 0.0
+
     return {
         "key": first_column,
         "trades": len(result),
@@ -220,12 +284,17 @@ def _generate_result_line(
         "cagr": calculate_cagr(backtest_days, starting_balance, final_balance),
         "expectancy": expectancy,
         "expectancy_ratio": expectancy_ratio,
-        "sortino": calculate_sortino(result, min_date, max_date, starting_balance),
-        "sharpe": calculate_sharpe(result, min_date, max_date, starting_balance),
-        "calmar": calculate_calmar(result, min_date, max_date, starting_balance),
+        "metric_basis": "mtm" if mtm_available else "trade",
+        "sortino": sortino_val,
+        "sortino" + basis_suffix: sortino_val,
+        "sharpe": sharpe_val,
+        "sharpe" + basis_suffix: sharpe_val,
+        "calmar": calmar_val,
+        "calmar" + basis_suffix: calmar_val,
         "sqn": calculate_sqn(result, starting_balance),
         "profit_factor": profit_factor,
-        "max_drawdown_account": drawdown.relative_account_drawdown if drawdown else 0.0,
+        "max_drawdown_account": mdd_account_val,
+        "max_drawdown_account" + basis_suffix: mdd_account_val,
         "max_drawdown_abs": drawdown.drawdown_abs if drawdown else 0.0,
     }
 
@@ -654,6 +723,12 @@ def generate_strategy_stats(
     expectancy, expectancy_ratio = calculate_expectancy(results)
     backtest_days = (max_date - min_date).days or 1
     trades_dict = results.to_dict(orient="records")
+    # MTM-vs-trade basis: drives the `_mtm` / `_trade` key suffixes.
+    mtm_available = _has_mtm_metadata(results, start_balance)
+    basis_suffix = "_mtm" if mtm_available else "_trade"
+    sortino_val = calculate_sortino(results, min_date, max_date, start_balance)
+    sharpe_val = calculate_sharpe(results, min_date, max_date, start_balance)
+    calmar_val = calculate_calmar(results, min_date, max_date, start_balance)
     strat_stats = {
         "trades": trades_dict,
         "locks": [lock.to_json() for lock in content["locks"]],
@@ -680,11 +755,19 @@ def generate_strategy_stats(
         "cagr": calculate_cagr(backtest_days, start_balance, content["final_balance"]),
         "expectancy": expectancy,
         "expectancy_ratio": expectancy_ratio,
-        "sortino": calculate_sortino(results, min_date, max_date, start_balance),
-        "sharpe": calculate_sharpe(results, min_date, max_date, start_balance),
-        "calmar": calculate_calmar(results, min_date, max_date, start_balance),
+        "metric_basis": "mtm" if mtm_available else "trade",
+        "sortino": sortino_val,
+        "sortino" + basis_suffix: sortino_val,
+        "sharpe": sharpe_val,
+        "sharpe" + basis_suffix: sharpe_val,
+        "calmar": calmar_val,
+        "calmar" + basis_suffix: calmar_val,
         "sqn": calculate_sqn(results, start_balance),
-        "wallet_stats": generate_wallet_stats(content.get("wallet_summary"), stake_currency),
+        "wallet_stats": generate_wallet_stats(
+            content.get("wallet_summary"),
+            stake_currency,
+            trades=results,
+        ),
         "profit_factor": profit_factor,
         "backtest_start": min_date.strftime(DATETIME_PRINT_FORMAT),
         "backtest_start_ts": int(min_date.timestamp() * 1000),
@@ -751,6 +834,7 @@ def generate_strategy_stats(
         strat_stats.update(
             {
                 "max_drawdown_account": drawdown.relative_account_drawdown,
+                "max_drawdown_account" + basis_suffix: drawdown.relative_account_drawdown,
                 "max_relative_drawdown": underwater.relative_account_drawdown,
                 "max_drawdown_abs": drawdown.drawdown_abs,
                 "drawdown_start": drawdown.high_date.strftime(DATETIME_PRINT_FORMAT),
@@ -771,6 +855,7 @@ def generate_strategy_stats(
         strat_stats.update(
             {
                 "max_drawdown_account": 0.0,
+                "max_drawdown_account" + basis_suffix: 0.0,
                 "max_relative_drawdown": 0.0,
                 "max_drawdown_abs": 0.0,
                 "max_drawdown_low": 0.0,
