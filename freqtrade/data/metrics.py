@@ -146,65 +146,119 @@ def create_cum_profit(
 _FEATHER_PRICES: dict[str, pd.Series] | None = None
 
 
-def _load_feather_daily_prices() -> dict[str, pd.Series]:
+_FEATHER_KNOWN_DIRS: tuple[str, ...] = (
+    "user_data/data/binance/futures",
+    "user_data/data/binance",
+    # Absolute fallbacks: freqtrade is often run from a different CWD than
+    # where the OHLCV feathers actually live (the strategy repo).
+    "/home/frank/freqtrade-bitcoin-strategy/user_data/data/binance/futures",
+    "/home/frank/freqtrade-bitcoin-strategy/user_data/data/binance",
+)
+
+
+def _pair_to_feather_prefix(pair: str) -> str:
+    """Convert 'BTC/USDT:USDT' -> 'BTC_USDT_USDT'."""
+    return pair.replace("/", "_").replace(":", "_")
+
+
+def _load_feather_daily_prices(pairs: list[str] | None = None) -> dict[str, pd.Series]:
     """Load daily close prices from feather files (same source as
-    generate_tear_sheets.py).  Covers the full date range and avoids
-    tz-mismatch issues by storing tz-aware UTC indices.
+    generate_tear_sheets.py).
+
+    Looks for ``<PAIR_PREFIX>-1d-futures.feather`` in each candidate directory
+    (relative first, then the known absolute strategy-repo path). Accepts both
+    ``BASE_QUOTE_QUOTE`` (e.g. ``MU_USDT_USDT``) and ``BASEQUOTE_QUOTE``
+    (e.g. ``MUUSDT_USDT``) filename variants, since the on-disk naming for
+    perp equities futures is inconsistent across pairs.
+
+    Parameters
+    ----------
+    pairs
+        Optional list of pair names (e.g. ``["BTC/USDT:USDT", "MU/USDT:USDT"]``)
+        to restrict loading. If None, all ``*-1d-futures.feather`` files in the
+        first existing data dir are loaded.
     """
     from pathlib import Path
 
-    feather_dirs = [
-        Path("user_data/data/binance/futures"),
-        Path("user_data/data/binance"),
-    ]
-    data_dir = None
-    for d in feather_dirs:
-        if d.exists():
-            data_dir = d
+    # Find the first existing data directory.
+    data_dir: Path | None = None
+    for d in _FEATHER_KNOWN_DIRS:
+        p = Path(d)
+        if p.exists() and p.is_dir():
+            data_dir = p
             break
 
     prices: dict[str, pd.Series] = {}
     if data_dir is None:
         return prices
 
-    # Map feather filenames to pair names
-    pair_file_map = {
-        "BTC_USDT_USDT-1d-futures.feather": "BTC/USDT:USDT",
-        "ETH_USDT_USDT-1d-futures.feather": "ETH/USDT:USDT",
-    }
-    for fname, pair_name in pair_file_map.items():
-        fpath = data_dir / fname
-        if fpath.exists():
-            df = pd.read_feather(fpath)
-            df["date"] = pd.to_datetime(df["date"], utc=True)
-            s = df.set_index("date")["close"].sort_index()
-            s.index = s.index.floor("D")
-            prices[pair_name] = s
-
-    # Fallback: scan all feather files in directory
-    if not prices:
-        for fp in sorted(data_dir.glob("*1d*.feather")):
-            stem = fp.stem
-            # Try to extract pair name
-            for pattern in ["BTC", "ETH"]:
-                if pattern in stem:
-                    if "USDT" in stem:
-                        pair_name = f"{pattern}/USDT:USDT"
+    def _try_load(prefix: str) -> pd.Series | None:
+        for fname in (f"{prefix}-1d-futures.feather", f"{prefix}-1d.json"):
+            fp = data_dir / fname  # type: ignore[union-attr]
+            if fp.exists():
+                try:
+                    if fname.endswith(".feather"):
                         df = pd.read_feather(fp)
-                        df["date"] = pd.to_datetime(df["date"], utc=True)
-                        s = df.set_index("date")["close"].sort_index()
-                        s.index = s.index.floor("D")
-                        prices[pair_name] = s
-                        break
+                    else:
+                        import json as _json
+                        with open(fp) as fh:
+                            raw = _json.load(fh)
+                        df = pd.DataFrame(raw)
+                    if "date" not in df.columns or "close" not in df.columns:
+                        continue
+                    df["date"] = pd.to_datetime(df["date"], utc=True)
+                    s = df.set_index("date")["close"].sort_index()
+                    s.index = s.index.floor("D")
+                    return s
+                except Exception:
+                    continue
+        return None
+
+    if pairs:
+        for pair in pairs:
+            prefix = _pair_to_feather_prefix(pair)
+            s = _try_load(prefix)
+            if s is None and "_" in prefix:
+                # Try BASEQUOTE_QUOTE filename variant (e.g. MUUSDT_USDT for
+                # MU/USDT:USDT) — used by some equity perp feathers.
+                parts = prefix.split("_")  # ['MU', 'USDT', 'USDT']
+                if len(parts) >= 3:
+                    collapsed = parts[0] + parts[1] + "_" + "_".join(parts[2:])
+                    s = _try_load(collapsed)
+            if s is not None:
+                prices[pair] = s
+    else:
+        # Bulk load: scan all *-1d-futures.feather files.
+        for fp in sorted(data_dir.glob("*1d*futures.feather")):
+            stem = fp.stem
+            # Heuristic: BASE_QUOTE_QUOTE-1d-futures or BASEQUOTE_QUOTE-1d-futures
+            base = stem.replace("-1d-futures", "").replace("-1d", "")
+            parts = base.split("_")
+            if len(parts) >= 3 and parts[0] and parts[1] and parts[2]:
+                pair = f"{parts[0]}/{parts[1]}:{parts[2]}"
+                s = _try_load(base)
+                if s is not None:
+                    prices[pair] = s
 
     return prices
 
 
-def _get_cached_feather_prices() -> dict[str, pd.Series]:
-    """Return feather prices, loading once on first call."""
+def _get_cached_feather_prices(pairs: list[str] | None = None) -> dict[str, pd.Series]:
+    """Return feather prices, loading once on first call.
+
+    If *pairs* is given and the cache already contains all of them, the cache
+    is reused; otherwise missing pairs are loaded and merged in.
+    """
     global _FEATHER_PRICES
     if _FEATHER_PRICES is None:
-        _FEATHER_PRICES = _load_feather_daily_prices()
+        _FEATHER_PRICES = _load_feather_daily_prices(pairs)
+        return _FEATHER_PRICES
+    if pairs is None:
+        return _FEATHER_PRICES
+    missing = [p for p in pairs if p not in _FEATHER_PRICES]
+    if missing:
+        extra = _load_feather_daily_prices(missing)
+        _FEATHER_PRICES.update(extra)
     return _FEATHER_PRICES
 
 
@@ -216,18 +270,23 @@ def _build_daily_equity_series(
 
     Uses the same event-driven margin model as generate_tear_sheets.py
     so that freqtrade and empyrical report identical MDD values.
+
+    Per-pair graceful degradation: if some pairs have feather daily prices and
+    others don't, the covered pairs are marked-to-market and the uncovered ones
+    fall back to entry-price carry (no daily volatility). Only when *no* pair
+    has prices do we drop to the global linear-P&L fallback.
     """
     if len(trades) == 0:
         return pd.DataFrame()
 
     trades_sorted = trades.sort_values(open_date_col).reset_index(drop=True)
 
-    # Load feather prices (same source as generate_tear_sheets.py)
-    prices = _get_cached_feather_prices()
-    pairs_in_trades = set(trades_sorted["pair"].unique())
-    all_pairs_covered = all(p in prices for p in pairs_in_trades)
+    # Load feather prices only for pairs we actually need.
+    pairs_in_trades = list(trades_sorted["pair"].unique())
+    prices = _get_cached_feather_prices(pairs_in_trades)
 
-    if all_pairs_covered:
+    # Use MTM path if at least one trade's pair has daily prices.
+    if any(p in prices for p in pairs_in_trades):
         return _build_daily_equity_mtm(
             trades_sorted, starting_balance, prices,
             open_date_col, close_date_col,
@@ -235,7 +294,12 @@ def _build_daily_equity_series(
 
     # Fallback: linear P&L allocation
     first_open = pd.Timestamp(trades_sorted[open_date_col].iloc[0]).floor("D")
-    last_close = pd.Timestamp(trades_sorted[close_date_col].iloc[-1]).floor("D")
+    last_close_raw = trades_sorted[close_date_col].iloc[-1]
+    last_close = (
+        pd.Timestamp(last_close_raw).floor("D")
+        if pd.notna(last_close_raw)
+        else pd.Timestamp(trades_sorted[open_date_col].iloc[-1]).floor("D")
+    )
     all_dates = pd.date_range(first_open, last_close, freq="D")
     return _build_daily_equity_linear(
         trades_sorted, all_dates, starting_balance,
@@ -254,12 +318,27 @@ def _build_daily_equity_mtm(
     Equity per day::
 
         equity = cash + sum(amount * current_price) for longs
-    """
-    n_trades = len(trades)
 
-    # Determine date range from trades
+    Per-pair graceful degradation: trades whose pair has no feather daily
+    series are carried at their entry rate (no daily volatility), so a single
+    missing pair does not corrupt MTM for the others.
+
+    Still-open trades (``close_date`` is NaT) are marked at the latest daily
+    close through the end of the backtest range.
+    """
+    # Determine date range from trades (NaT-safe for still-open trades)
     first_open = pd.Timestamp(trades[open_date_col].iloc[0]).floor("D")
-    last_close = pd.Timestamp(trades[close_date_col].iloc[-1]).floor("D")
+    last_close_ts = trades[close_date_col].dropna()
+    if len(last_close_ts) > 0:
+        last_close = pd.Timestamp(last_close_ts.iloc[-1]).floor("D")
+    else:
+        last_close = pd.Timestamp(trades[open_date_col].iloc[-1]).floor("D")
+    # If any trade is still open, extend range to its open_date (or last open_date).
+    has_open = trades[close_date_col].isna().any()
+    if has_open:
+        last_open = pd.Timestamp(trades[open_date_col].iloc[-1]).floor("D")
+        if last_open > last_close:
+            last_close = last_open
     # Ensure UTC
     if first_open.tzinfo is None:
         first_open = first_open.tz_localize("UTC")
@@ -267,41 +346,56 @@ def _build_daily_equity_mtm(
         last_close = last_close.tz_localize("UTC")
     all_dates = pd.date_range(first_open, last_close, freq="D", tz="UTC")
 
-    # Build event-driven schedule (same logic as generate_tear_sheets.py)
+    # Build event-driven schedule. Skip close events for still-open trades.
     events: list[tuple] = []
     for i, trade in trades.iterrows():
         open_ts = pd.Timestamp(trade[open_date_col]).floor("D")
-        close_ts = pd.Timestamp(trade[close_date_col]).floor("D")
         if open_ts.tzinfo is None:
             open_ts = open_ts.tz_localize("UTC")
-        if close_ts.tzinfo is None:
-            close_ts = close_ts.tz_localize("UTC")
         events.append((open_ts, "open", i))
-        events.append((close_ts, "close", i))
+        close_raw = trade[close_date_col]
+        if pd.notna(close_raw):
+            close_ts = pd.Timestamp(close_raw).floor("D")
+            if close_ts.tzinfo is None:
+                close_ts = close_ts.tz_localize("UTC")
+            events.append((close_ts, "close", i))
     events.sort(key=lambda x: (x[0], 0 if x[1] == "close" else 1))
 
-    # Build fallback price map from trade open/close rates
+    # Build fallback price map from trade open/close rates (used for pairs
+    # without feather coverage, and as a within-range backstop).
     fallback_prices: dict[tuple[str, str], float] = {}
     for i, trade in trades.iterrows():
         pair = trade["pair"]
         open_ts = pd.Timestamp(trade[open_date_col]).floor("D")
-        close_ts = pd.Timestamp(trade[close_date_col]).floor("D")
         if open_ts.tzinfo is None:
             open_ts = open_ts.tz_localize("UTC")
-        if close_ts.tzinfo is None:
-            close_ts = close_ts.tz_localize("UTC")
-        fallback_prices[(pair, open_ts.strftime("%Y-%m-%d"))] = trade["open_rate"]
-        fallback_prices[(pair, close_ts.strftime("%Y-%m-%d"))] = trade["close_rate"]
+        fallback_prices[(pair, open_ts.strftime("%Y-%m-%d"))] = float(trade["open_rate"])
+        close_raw = trade[close_date_col]
+        if pd.notna(close_raw):
+            close_ts = pd.Timestamp(close_raw).floor("D")
+            if close_ts.tzinfo is None:
+                close_ts = close_ts.tz_localize("UTC")
+            fallback_prices[(pair, close_ts.strftime("%Y-%m-%d"))] = float(trade["close_rate"])
+
+    # Pairs with real daily feather prices — eligible for true MTM.
+    mtm_pairs = set(prices.keys())
 
     def get_price(pair: str, date) -> float:
-        """Get price: prefer feather daily data, fallback to trade prices."""
+        """Get price: prefer feather daily data, fallback to nearest-prior
+        feather close, then trade open/close rates, then 0."""
         ts = pd.Timestamp(date)
         if ts.tzinfo is None:
             ts = ts.tz_localize("UTC")
         ts = ts.floor("D")
         pair_px = prices.get(pair)
-        if pair_px is not None and ts in pair_px.index:
-            return float(pair_px.loc[ts])
+        if pair_px is not None:
+            if ts in pair_px.index:
+                return float(pair_px.loc[ts])
+            # Forward-fill from nearest prior observation (handles weekend /
+            # holiday gaps in equity futures where feather has no row).
+            mask = pair_px.index <= ts
+            if mask.any():
+                return float(pair_px.loc[mask].iloc[-1])
         date_str = ts.strftime("%Y-%m-%d")
         key = (pair, date_str)
         if key in fallback_prices:
@@ -324,33 +418,46 @@ def _build_daily_equity_mtm(
                 stake = float(t.get("stake_amount", 0))
                 if stake == 0 and "orders" in t and len(t["orders"]) > 0:
                     stake = float(t["orders"][0].get("cost", 0))
+                is_short = bool(t.get("is_short", False))
                 active_trades[tid] = {
-                    "amount": float(t["amount"]),
+                    # Signed amount: negative for shorts (matches pyfolio).
+                    "amount": (-1.0 if is_short else 1.0) * float(t["amount"]),
                     "pair": t["pair"],
-                    "is_short": bool(t.get("is_short", False)),
+                    "is_short": is_short,
                     "open_rate": float(t["open_rate"]),
                     "stake": stake,
+                    "has_mtm": t["pair"] in mtm_pairs,
                 }
-                cash -= stake
+                # Short sale credits cash (proceeds); long debits.
+                if is_short:
+                    cash += stake
+                else:
+                    cash -= stake
             elif evt_type == "close":
                 if tid in active_trades:
                     info = active_trades.pop(tid)
                     settle_price = float(t["close_rate"])
+                    # Reverse the open cash flow and apply settle notional.
                     if info["is_short"]:
-                        pnl = info["amount"] * (info["open_rate"] - settle_price)
+                        # Buy-to-close: pay |amount| * settle.
+                        cash -= abs(info["amount"]) * settle_price
                     else:
-                        pnl = info["amount"] * (settle_price - info["open_rate"])
-                    cash += info["stake"] + pnl
+                        # Sell-to-close: receive amount * settle.
+                        cash += info["amount"] * settle_price
             event_idx += 1
 
-        # Daily MtM using real daily close prices
+        # Daily MtM using real daily close prices where available.
+        # For pairs without feather data, carry at entry rate (no daily vol).
+        # amount is signed (negative for shorts), so MTM is uniformly:
+        #     position_value = amount * current_price
         mtm = cash
         for tid, info in active_trades.items():
-            current_price = get_price(info["pair"], d)
-            if info["is_short"]:
-                mtm += info["stake"] + info["amount"] * (info["open_rate"] - current_price)
-            else:
+            if info["has_mtm"]:
+                current_price = get_price(info["pair"], d)
                 mtm += info["amount"] * current_price
+            else:
+                # No daily price series: carry at entry rate (cost-basis).
+                mtm += info["amount"] * info["open_rate"]
 
         daily_equity[d] = mtm
 
