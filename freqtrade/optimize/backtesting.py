@@ -1740,6 +1740,14 @@ class Backtesting:
 
         self.handle_left_open(LocalTrade.bt_trades_open_pp, data=data)
         self.wallets.update()
+        # handle_left_open (force_exit) mutates internal wallet state to settle
+        # remaining open positions at the last available price, but does NOT
+        # call _capture_wallet. Without an explicit capture here, wallet_captures
+        # misses the final force_exit balance, so wallet.feather written into
+        # the backtest zip ends at the last periodic capture (stale).
+        # Downstream empyrical/pyfolio metrics that read wallet.feather then
+        # miss the final-day move from open positions being force-closed.
+        self._capture_wallet(end_date, self.strategy.config["stake_currency"], 1)
 
         results = trade_list_to_dataframe(LocalTrade.bt_trades)
         return {
