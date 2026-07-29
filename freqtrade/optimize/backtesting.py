@@ -1248,6 +1248,22 @@ class Backtesting:
                     trade, exit_row, exit_row[OPEN_IDX], trade.amount, ExitType.FORCE_EXIT.value
                 )
                 trade.exit_reason = ExitType.FORCE_EXIT.value
+                # If price_to_precision pushed ft_price outside [LOW, HIGH] (e.g. when
+                # open==high and rounding promotes the last digit upward), clamp the
+                # order's ft_price into the candle so FORCE_EXIT fills. Without this,
+                # trades silently disappear at backtest end.
+                last_order = trade.orders[-1] if trade.orders else None
+                if last_order is not None:
+                    low_b = exit_row[LOW_IDX]
+                    high_b = exit_row[HIGH_IDX]
+                    if last_order.ft_price > high_b:
+                        last_order.ft_price = high_b
+                        last_order.price = high_b
+                        last_order.average = high_b
+                    elif last_order.ft_price < low_b:
+                        last_order.ft_price = low_b
+                        last_order.price = low_b
+                        last_order.average = low_b
                 self._process_exit_order(
                     trade.orders[-1], trade, exit_row[DATE_IDX].to_pydatetime(), exit_row, pair
                 )
